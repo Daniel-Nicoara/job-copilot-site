@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The query holds a one-time authorization code: never send it on in a Referer. -->
+<meta name="referrer" content="no-referrer">
+<!-- Nothing but this page's own script may run. The hash is over the exact text below; a test
+     asserts that it still matches, so a hand edit here cannot silently break the page. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-cS5Edd9zSgFH12o0KJiUCH9o+6Qq/ndK7GAPmlLX9OM='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Faircopy</title>
+<style>
+  html, body { height: 100%; }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: #1d1d1f;
+    background: #fbfbfd;
+  }
+</style>
+</head>
+<body>
+<p id="line">Couldn't return to Faircopy.</p>
+<script>/**
+ * The relay page's whole brain: GitHub Pages -> this app.
+ *
+ * WHAT THIS FILE IS. Google sends the browser here after consent, because a Web application client
+ * may only redirect to a registered public HTTPS address. This page is static, has no server, no
+ * external resources and no analytics; all it does is decide whether it may forward the reply, and
+ * if so hand the browser to the app that started the sign-in.
+ *
+ * WHY IT CARRIES AN ALLOWLIST. The destination is taken from the sign-in's `state`, which came
+ * through Google — but the page cannot know it is genuine. If it forwarded to any address at all,
+ * it would be an open redirect that also hands over one-time authorization codes. So the origin is
+ * re-parsed strictly (`new URL(origin).origin === origin`: no path, no query, no userinfo, no
+ * trailing dot), and only loopback or an RFC1918 IPv4 literal is accepted. Those are the app's own
+ * private addresses; a public one would need a line added here, which is the point of a list.
+ *
+ * WHAT IT FORWARDS. Only `code`, `state` and `error`, rebuilt with `URLSearchParams` — never
+ * `location.search` as it arrived, which would carry anything else Google or a stranger appended.
+ *
+ * WHAT IT REFUSES. No state, a state with no dot or more than one, a state past a fixed length, an
+ * origin that is not on the list, and a decoded origin that will not parse. All of them show one
+ * line: "Couldn't return to Faircopy."
+ *
+ * The exact text of this file is what `docs/relay/oauth/callback.html` inlines, and its SHA-256 is
+ * the page's `script-src` value. `tests/relay-page.test.ts` asserts both.
+ */
+
+/** Longer than any state this app mints (32 random bytes + a 43-character origin, at most). */
+var RELAY_MAX_STATE = 512;
+
+/** The one thing this page says when it will not forward. */
+var RELAY_FAILED = "Couldn't return to Faircopy.";
+
+/** "Returning to Faircopy…", shown while the navigation happens. */
+var RELAY_GOING = "Returning to Faircopy…";
+
+/** `a.b.c.d`, each part a plain decimal byte, or null. */
+function relayIpv4(hostname) {
+  var found = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+  if (found === null) return null;
+  var bytes = [];
+  for (var i = 1; i <= 4; i++) {
+    var byte = Number(found[i]);
+    if (!(byte >= 0 && byte <= 255)) return null;
+    bytes.push(byte);
+  }
+  return bytes;
+}
+
+/** 10/8, 172.16/12 and 192.168/16 — the addresses an app on this network answers on. */
+function relayPrivateIpv4(hostname) {
+  var bytes = relayIpv4(hostname);
+  if (bytes === null) return false;
+  if (bytes[0] === 10) return true;
+  if (bytes[0] === 172 && bytes[1] >= 16 && bytes[1] <= 31) return true;
+  return bytes[0] === 192 && bytes[1] === 168;
+}
+
+/**
+ * The origin, when this page may send a code to it, else null.
+ *
+ * `http:` is allowed for loopback only (the app on 127.0.0.1), never for a private address on the
+ * network: a code on plain http there is a code any machine on the segment can read.
+ */
+function relayOriginAllowed(origin) {
+  var url;
+  try {
+    url = new URL(origin);
+  } catch (err) {
+    return null;
+  }
+  if (url.origin !== origin) return null;
+  if (url.username !== "" || url.password !== "") return null;
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  var hostname = url.hostname.toLowerCase();
+  if (hostname === "") return null;
+  // `192.168.0.114.` is a different host name from `192.168.0.114`.
+  if (hostname.charAt(hostname.length - 1) === ".") return null;
+  if (hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]" || hostname === "::1") return url;
+  if (url.protocol !== "https:") return null;
+  return relayPrivateIpv4(hostname) ? url : null;
+}
+
+/** The origin half of the state, decoded, or null when the state is not shaped like one of ours. */
+function relayStateOrigin(state) {
+  if (typeof state !== "string") return null;
+  if (state === "" || state.length > RELAY_MAX_STATE) return null;
+  var first = state.indexOf(".");
+  if (first <= 0) return null;
+  if (first !== state.lastIndexOf(".")) return null;
+  if (first === state.length - 1) return null;
+  var encoded = state.slice(first + 1);
+  if (!/^[A-Za-z0-9_-]+$/.test(encoded)) return null;
+  var padded = encoded.replace(/-/g, "+").replace(/_/g, "/");
+  while (padded.length % 4 !== 0) padded += "=";
+  var binary;
+  try {
+    binary = atob(padded);
+  } catch (err) {
+    return null;
+  }
+  return binary;
+}
+
+/**
+ * Where the browser goes next, from the query alone.
+ *
+ * @param {string} search e.g. "?state=…&code=…"
+ * @returns {{ok:true, url:string}|{ok:false}}
+ */
+function relayPlan(search) {
+  var params = new URLSearchParams(typeof search === "string" ? search : "");
+  var origin = relayStateOrigin(params.get("state"));
+  var target = origin === null ? null : relayOriginAllowed(origin);
+  if (target === null) return { ok: false };
+
+  var next = new URL("/api/email/connect/return", target);
+  var names = ["code", "state", "error"];
+  for (var i = 0; i < names.length; i++) {
+    var value = params.get(names[i]);
+    if (value !== null) next.searchParams.set(names[i], value);
+  }
+  return { ok: true, url: next.toString() };
+}
+
+/** What the page does when it loads. Guarded so the same file can be imported by a test. */
+function relayRun() {
+  var line = document.getElementById("line");
+  var plan = relayPlan(window.location.search);
+  if (!plan.ok) {
+    if (line !== null) line.textContent = RELAY_FAILED;
+    return;
+  }
+  if (line !== null) line.textContent = RELAY_GOING;
+  try {
+    // Drop the query from this page's own history entry before leaving it.
+    window.history.replaceState(null, "", window.location.pathname);
+  } catch (err) {
+    /* an opaque origin or a locked-down browser: the navigation below is what matters */
+  }
+  window.location.replace(plan.url);
+}
+
+if (typeof window !== "undefined" && typeof document !== "undefined" && window.location) relayRun();
+</script>
+</body>
+</html>
