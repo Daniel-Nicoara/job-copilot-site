@@ -7,7 +7,7 @@
 <meta name="referrer" content="no-referrer">
 <!-- Nothing but this page's own script may run. The hash is over the exact text below; a test
      asserts that it still matches, so a hand edit here cannot silently break the page. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-cS5Edd9zSgFH12o0KJiUCH9o+6Qq/ndK7GAPmlLX9OM='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-iMANJocOFySNTkiy6Ax7YF8QAt/s+LHeLptYhWBNXRQ='; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>Faircopy</title>
 <style>
   html, body { height: 100%; }
@@ -36,8 +36,9 @@
  * through Google — but the page cannot know it is genuine. If it forwarded to any address at all,
  * it would be an open redirect that also hands over one-time authorization codes. So the origin is
  * re-parsed strictly (`new URL(origin).origin === origin`: no path, no query, no userinfo, no
- * trailing dot), and only loopback or an RFC1918 IPv4 literal is accepted. Those are the app's own
- * private addresses; a public one would need a line added here, which is the point of a list.
+ * trailing dot), and only loopback, an RFC1918 IPv4 literal, or one of the operator's own exact
+ * public names in `RELAY_RETURN_HOSTS` is accepted — that last case over https only. Never a
+ * wildcard for any of them: a public name is a line added here, which is the point of a list.
  *
  * WHAT IT FORWARDS. Only `code`, `state` and `error`, rebuilt with `URLSearchParams` — never
  * `location.search` as it arrived, which would carry anything else Google or a stranger appended.
@@ -58,6 +59,13 @@ var RELAY_FAILED = "Couldn't return to Faircopy.";
 
 /** "Returning to Faircopy…", shown while the navigation happens. */
 var RELAY_GOING = "Returning to Faircopy…";
+
+/**
+ * The relay operator's own public host names, exact and lowercase — the same names the app's server
+ * lists in `FAIRCOPY_RETURN_HOSTS`. Never a wildcard or a suffix match: anyone can register a name
+ * under `duckdns.org` or `ts.net`, so a wildcard would be an open redirect that hands over codes.
+ */
+var RELAY_RETURN_HOSTS = ["jobcopilot-home.duckdns.org"];
 
 /** `a.b.c.d`, each part a plain decimal byte, or null. */
 function relayIpv4(hostname) {
@@ -85,7 +93,8 @@ function relayPrivateIpv4(hostname) {
  * The origin, when this page may send a code to it, else null.
  *
  * `http:` is allowed for loopback only (the app on 127.0.0.1), never for a private address on the
- * network: a code on plain http there is a code any machine on the segment can read.
+ * network or for one of the operator's public names (`RELAY_RETURN_HOSTS`, https only): a code on
+ * plain http there is a code any machine on the segment can read.
  */
 function relayOriginAllowed(origin) {
   var url;
@@ -103,6 +112,8 @@ function relayOriginAllowed(origin) {
   if (hostname.charAt(hostname.length - 1) === ".") return null;
   if (hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]" || hostname === "::1") return url;
   if (url.protocol !== "https:") return null;
+  // The operator's own names: exact match only, no suffix and no wildcard.
+  if (RELAY_RETURN_HOSTS.indexOf(hostname) !== -1) return url;
   return relayPrivateIpv4(hostname) ? url : null;
 }
 
